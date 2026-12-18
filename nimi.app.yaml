@@ -1,0 +1,77 @@
+schema_version: 2
+manifest_role: submitted-input
+profile: standalone
+app_id: io.github.nimiplatform.invoiceshelf
+public_slug: invoiceshelf
+carriers:
+  - managed-web
+  - web
+routing_mode: spa
+surface_tone: auto
+access_mode: guest-preview
+locales:
+  en:
+    display_name: InvoiceShelf
+    summary: Local-first freelancer estimates, invoices, and payment tracking with print/PDF preview, an on-demand Nimi AI Billing Drafter, Kimai unbilled timesheet import, and one-click ezBookkeeping income recording.
+  zh:
+    display_name: InvoiceShelf 自由职业开票助手
+    summary: 本地优先的自由职业报价单、发票与回款管理工具，支持打印/PDF 预览、按需 Nimi AI 账单起草助手、Kimai 未结工时导入及一键入账至 ezBookkeeping。
+app_access:
+  - runtime.consume
+  - integration.consume
+ai_slots:
+  - slot_id: billing_drafter
+    capability_contract: text.generate
+    label: AI Billing Drafter
+    description: Converts natural-language project scopes or work notes into itemized invoice and estimate drafts with quantities, rates, and payment terms, and drafts polite overdue payment reminder emails.
+    required: true
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4457
+  web:
+    command: pnpm run dev:web-renderer
+    local_port: 4457
+safety_profile:
+  intended_audience: general
+  content_descriptors: []
+  ai:
+    direct_interaction: true
+    interaction_notice: present
+    risk_features: []
+    subject_notice: not-applicable
+    outputs:
+      - modality: text
+        exposure: exportable
+        publication_control: not-applicable
+        in_product_notice: present
+        export_visible_marking: absent
+        machine_readable_marking: absent
+  data_practices:
+    publisher_direct_external_network: false
+    telemetry: []
+    third_party_account: none
+    user_content_sharing: none
+    commercial_features: []
+    sensitive_data_categories:
+      - financial
+  high_impact_decision_uses: []
+metadata:
+  icon: assets/icon.png
+  author: InvoiceShelf contributors; Nimi adaptation contributors
+  homepage_url: https://github.com/nimiplatform/InvoiceShelf
+  support_url: https://github.com/nimiplatform/InvoiceShelf/issues
