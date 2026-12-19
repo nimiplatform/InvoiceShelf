@@ -735,6 +735,12 @@ export class InvoiceShelfBackend {
     if (cookieHeaderOverride) {
       headers.set('cookie', cookieHeaderOverride);
     }
+    if (!headers.has('referer')) {
+      const ref = typeof request.referrer === 'string' && request.referrer.startsWith(parsedOrigin.origin)
+        ? request.referrer
+        : `${parsedOrigin.origin}/`;
+      headers.set('referer', ref);
+    }
     headers.set('x-nimi-host-key', this.hostKey);
     headers.set('x-nimi-forwarded-host', parsedOrigin.host);
     headers.set('x-forwarded-host', parsedOrigin.host);

@@ -627,7 +627,7 @@ $app = require_once $appRootReal . DIRECTORY_SEPARATOR . 'bootstrap' . DIRECTORY
 $autoLogin = getenv('INVOICESHELF_AUTO_LOGIN') === '1';
 $hasLaravelSessionCookie = false;
 foreach ($_COOKIE as $cookieName => $cookieVal) {
-    if (str_ends_with((string) $cookieName, '_session') && is_string($cookieVal) && $cookieVal !== '') {
+    if ((str_ends_with((string) $cookieName, '_session') || str_ends_with((string) $cookieName, '-session')) && is_string($cookieVal) && $cookieVal !== '') {
         $hasLaravelSessionCookie = true;
         break;
     }
