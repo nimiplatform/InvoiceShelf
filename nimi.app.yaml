@@ -4,48 +4,55 @@ profile: standalone
 app_id: io.github.nimiplatform.invoiceshelf
 public_slug: invoiceshelf
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: InvoiceShelf
-    summary: Local-first freelancer estimates, invoices, and payment tracking with print/PDF preview, an on-demand Nimi AI Billing Drafter, Kimai unbilled timesheet import, and one-click ezBookkeeping income recording.
+    summary: Local-first personal and freelance invoicing engine powered by upstream InvoiceShelf PHP 8.5, Laravel, Vue, and SQLite, with PDF generation, an on-demand Nimi AI Billing Copilot, billing aging provider, and ezBookkeeping income recording.
   zh:
     display_name: InvoiceShelf 自由职业开票助手
-    summary: 本地优先的自由职业报价单、发票与回款管理工具，支持打印/PDF 预览、按需 Nimi AI 账单起草助手、Kimai 未结工时导入及一键入账至 ezBookkeeping。
+    summary: 本地优先的个人与自由职业开票引擎，内置原版 InvoiceShelf PHP 8.5、Laravel、Vue 与 SQLite，支持 PDF 生成、按需 Nimi AI 账单副驾驶、应收账龄数据提供及一键入账至 ezBookkeeping。
 app_access:
   - runtime.consume
+  - integration.provide
   - integration.consume
 ai_slots:
-  - slot_id: billing_drafter
+  - slot_id: assistant
     capability_contract: text.generate
-    label: AI Billing Drafter
-    description: Converts natural-language project scopes or work notes into itemized invoice and estimate drafts with quantities, rates, and payment terms, and drafts polite overdue payment reminder emails.
+    label: AI Billing Copilot
+    description: Reads live invoices, customers, and payments from your local InvoiceShelf SQLite database to draft itemized invoice lines, write polite overdue follow-up emails, and summarize cashflow aging.
     required: true
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (invoiceshelf-data/database.sqlite)
+      purpose: Local SQLite InvoiceShelf database storing companies, customers, items, estimates, invoices, credit notes, payments, taxes, expenses, and settings
+      expected_size_band: A few MB to hundreds of MB depending on billing history
+    - path_pattern: Electron userData within the Nimi host profile (invoiceshelf-data/storage/)
+      purpose: Local generated invoice/estimate/payment PDFs, uploaded company logos and attachments, DomPDF font cache, Laravel file sessions, cache, and logs
+      expected_size_band: A few MB to several GB depending on generated PDFs and attachments
+    - path_pattern: Electron userData within the Nimi host profile (invoiceshelf-data/.env)
+      purpose: Local generated Laravel runtime configuration and persistent APP_KEY for the embedded loopback InvoiceShelf server
+      expected_size_band: Under 16 KB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4457
-  web:
-    command: pnpm run dev:web-renderer
-    local_port: 4457
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/invoiceshelf-nimi-shell-win32-x64
+      runtime_entry: payload/invoiceshelf-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/invoiceshelf-nimi-shell-darwin-arm64
+      runtime_entry: payload/invoiceshelf-nimi-shell.app/Contents/MacOS/invoiceshelf-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -56,10 +63,10 @@ safety_profile:
     subject_notice: not-applicable
     outputs:
       - modality: text
-        exposure: exportable
+        exposure: in-app-only
         publication_control: not-applicable
         in_product_notice: present
-        export_visible_marking: absent
+        export_visible_marking: not-applicable
         machine_readable_marking: absent
   data_practices:
     publisher_direct_external_network: false
