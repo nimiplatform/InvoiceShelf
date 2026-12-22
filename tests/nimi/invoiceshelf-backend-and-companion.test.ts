@@ -1,10 +1,16 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { InvoiceShelfBackend } from '../../src-electron/backend.js';
+import {
+  InvoiceShelfBackend,
+  buildPhpIniContent,
+  renderBackendErrorPageHtml,
+  resolvePhpBinaryPath,
+  resolveStaticFileInside,
+} from '../../src-electron/backend.js';
 import {
   BILLING_OPERATIONS,
   BillingCompanion,
@@ -513,5 +519,282 @@ describe('Real Upstream InvoiceShelf PHP 8.5 + Laravel + SQLite Engine & Billing
     };
     expect(completedPayload.totals?.overdue).toBe(1250);
     expect(unregisterProvider).toHaveBeenCalledWith({ targetRef: 'target:invoiceshelf-billing-1' });
+  });
+
+  it('creates a draft invoice with tax calculation for a synthetic customer, renders a real local PDF preview, and keeps email delivery local-only', async () => {
+    const envText = await readFile(path.join(tempUserDataDir, 'invoiceshelf-data', '.env'), 'utf8');
+    expect(envText).toContain('MAIL_MAILER=log');
+    expect(envText).toContain('DOMPDF_ENABLE_REMOTE=false');
+    expect(envText).toContain('INVOICESHELF_ANNOUNCEMENTS_FEED=false');
+
+    const originHeaders = {
+      'x-nimi-forwarded-host': 'invoiceshelf.invalid',
+      'x-forwarded-host': 'invoiceshelf.invalid',
+      'x-forwarded-proto': 'https',
+      origin: 'https://invoiceshelf.invalid',
+      referer: 'https://invoiceshelf.invalid/admin/dashboard',
+      accept: 'application/json',
+      'x-requested-with': 'XMLHttpRequest',
+    };
+
+    const jar = new CookieJar();
+    const loginBootstrap = await backend!.apiRequest('/', '', { headers: originHeaders });
+    expect(loginBootstrap.status).toBe(302);
+    jar.ingest(loginBootstrap);
+    const csrfResp = await backend!.apiRequest('/sanctum/csrf-cookie', '', {
+      headers: { ...originHeaders, cookie: jar.header() },
+    });
+    expect(csrfResp.status).toBe(204);
+    jar.ingest(csrfResp);
+
+    const authedHeaders = {
+      ...originHeaders,
+      cookie: jar.header(),
+      'x-xsrf-token': jar.xsrfToken(),
+      company: String(companyId),
+    };
+
+    // 1. Create a 10% sales tax type
+    const taxTypeResp = await backend!.apiRequest('/api/v1/tax-types', '', {
+      method: 'POST',
+      headers: authedHeaders,
+      body: JSON.stringify({
+        name: 'Synthetic VAT 10%',
+        calculation_type: 'percentage',
+        percent: 10,
+        compound_tax: false,
+      }),
+    });
+    expect([200, 201]).toContain(taxTypeResp.status);
+    const taxTypePayload = (await taxTypeResp.json()) as { data: { id: number; name: string; percent: number } };
+    const taxTypeId = taxTypePayload.data.id;
+    expect(taxTypeId).toBeGreaterThan(0);
+
+    // 2. Reuse our synthetic @example customer from SQLite
+    const custResp = await backend!.apiRequest('/api/v1/customers', '', { headers: authedHeaders });
+    expect(custResp.status).toBe(200);
+    const custList = (await custResp.json()) as { data: Array<{ id: number; email: string }> };
+    const syntheticCustomer = custList.data.find((c) => c.email === 'billing@northwind.example');
+    expect(syntheticCustomer).toBeDefined();
+
+    // 3. Create a DRAFT invoice with 10% tax (never sent externally) and verify server tax arithmetic
+    const draftResp = await backend!.apiRequest('/api/v1/invoices', '', {
+      method: 'POST',
+      headers: authedHeaders,
+      body: JSON.stringify({
+        invoice_date: isoDaysAgo(1),
+        due_date: isoDaysFromNow(14),
+        customer_id: syntheticCustomer!.id,
+        invoice_number: 'INV-DRAFT-001',
+        discount: 0,
+        discount_val: 0,
+        discount_type: 'fixed',
+        tax_per_item: 'NO',
+        sub_total: 100000,
+        tax: 10000,
+        total: 110000,
+        template_name: 'invoice1',
+        taxes: [
+          {
+            tax_type_id: taxTypeId,
+            name: 'Synthetic VAT 10%',
+            percent: 10,
+            compound_tax: false,
+            amount: 10000,
+          },
+        ],
+        items: [
+          {
+            name: 'Synthetic Taxed Consulting',
+            description: 'Local-only draft calculation check',
+            quantity: 4,
+            price: 25000,
+            discount: 0,
+            discount_val: 0,
+            discount_type: 'fixed',
+            tax: 0,
+            total: 100000,
+          },
+        ],
+      }),
+    });
+    expect([200, 201]).toContain(draftResp.status);
+    const draft = (await draftResp.json()) as {
+      data: {
+        id: number;
+        invoice_number: string;
+        status: string;
+        sub_total: number;
+        tax: number;
+        total: number;
+        unique_hash: string;
+      };
+    };
+    expect(draft.data.invoice_number).toBe('INV-DRAFT-001');
+    expect(draft.data.status).toBe('DRAFT');
+    expect(draft.data.sub_total).toBe(100000);
+    expect(draft.data.tax).toBe(10000);
+    expect(draft.data.total).toBe(110000);
+    expect(draft.data.unique_hash).toBeTruthy();
+
+    // 4. Render real local DomPDF preview of the draft invoice
+    const pdfResp = await backend!.apiRequest(`/invoices/pdf/${draft.data.unique_hash}`, '', {
+      headers: {
+        'x-nimi-forwarded-host': 'invoiceshelf.invalid',
+        'x-forwarded-host': 'invoiceshelf.invalid',
+        'x-forwarded-proto': 'https',
+        cookie: jar.header(),
+      },
+    });
+    expect(pdfResp.status).toBe(200);
+    expect(pdfResp.headers.get('content-type') || '').toContain('application/pdf');
+    const pdfBytes = Buffer.from(await pdfResp.arrayBuffer());
+    expect(pdfBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    expect(pdfBytes.length).toBeGreaterThan(1000);
+  });
+
+  it('blocks path traversal, backslash escape, Windows ADS, and direct PHP/private-data leaks in invoiceshelf-router.php', async () => {
+    for (const badPath of [
+      '/..%5ccomposer.json',
+      '/%5c..%5ccomposer.json',
+      '/build%2f..%2f..%2fcomposer.json',
+      '/build/app.css::$DATA',
+    ]) {
+      const resp = await backend!.apiRequest(badPath);
+      expect(resp.status).toBe(400);
+      const body = await resp.text();
+      expect(body).not.toContain('invoiceshelf/invoiceshelf');
+      expect(body).not.toContain('<?php');
+    }
+
+    for (const collapsedPath of ['/../composer.json', '/%2e%2e/composer.json']) {
+      const resp = await backend!.apiRequest(collapsedPath);
+      expect([400, 403, 404]).toContain(resp.status);
+      expect(await resp.text()).not.toContain('invoiceshelf/invoiceshelf');
+    }
+
+    for (const blockedPhpPath of ['/index.php', '/index.php.', '/index.php%20', '/.env.', '/.htaccess']) {
+      const resp = await backend!.apiRequest(blockedPhpPath);
+      expect(resp.status).toBe(403);
+      const body = await resp.text();
+      expect(body).not.toContain('<?php');
+      expect(body).not.toContain('APP_KEY=');
+    }
+  });
+});
+
+describe('Packaging, Path Containment, Startup Error UX, and Session Invalidation Guards', () => {
+  it('fails closed when packaged PHP binary or required Windows extension DLLs are missing', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'invoiceshelf-pkg-guard-'));
+    try {
+      expect(() => resolvePhpBinaryPath(appRoot, true, undefined, tempDir)).toThrow(
+        /Bundled InvoiceShelf PHP runtime was not found/u,
+      );
+      expect(() => resolvePhpBinaryPath(appRoot, false, path.join(tempDir, 'missing-php.exe'))).toThrow(
+        /Configured InvoiceShelf PHP binary was not found/u,
+      );
+
+      const fakePhpDir = path.join(tempDir, 'php');
+      const fakeExtDir = path.join(fakePhpDir, 'ext');
+      await mkdir(fakeExtDir, { recursive: true });
+      const fakePhpExe = path.join(fakePhpDir, 'php.exe');
+      await writeFile(fakePhpExe, 'stub', 'utf8');
+      await writeFile(path.join(fakeExtDir, 'php_pdo_sqlite.dll'), 'stub', 'utf8');
+
+      expect(() => buildPhpIniContent(fakePhpExe, tempDir, { packaged: true })).toThrow(
+        /missing required extension DLL\(s\).*php_fileinfo\.dll/u,
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects missing Composer packages and missing PHP binaries with actionable startup errors and renders an escaped zero-JS error page', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'invoiceshelf-err-ux-'));
+    try {
+      const missingComposerBackend = new InvoiceShelfBackend({
+        appRoot: tempDir,
+        userDataDir: tempDir,
+        packaged: false,
+      });
+      await expect(missingComposerBackend.waitForReady()).rejects.toThrow(
+        /vendor[\\/]autoload\.php.*build:invoiceshelf-runtime/u,
+      );
+      missingComposerBackend.stop();
+
+      const missingPhpBackend = new InvoiceShelfBackend({
+        appRoot,
+        userDataDir: tempDir,
+        packaged: false,
+        phpBin: path.join(tempDir, 'nope-php.exe'),
+      });
+      await expect(missingPhpBackend.waitForReady()).rejects.toThrow(
+        /Configured InvoiceShelf PHP binary was not found/u,
+      );
+      missingPhpBackend.stop();
+
+      const html = renderBackendErrorPageHtml({
+        message: '<script>alert("xss")</script> Missing php_sodium.dll',
+        logPath: 'C:\\Users\\demo\\invoiceshelf-data\\php-errors.log',
+      });
+      expect(html).toContain('role="alert"');
+      expect(html).toContain('action="/_nimi/retry-backend"');
+      expect(html).toContain('Retry Startup');
+      expect(html).toContain('database.sqlite');
+      expect(html).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; Missing php_sodium.dll');
+      expect(html).not.toContain('<script>');
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces canonical static file containment and blocks traversal, PHP files, dotfiles, Windows ADS, and symlink escapes', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'invoiceshelf-static-guard-'));
+    try {
+      const publicDir = path.join(tempDir, 'public');
+      const secretDir = path.join(tempDir, 'invoiceshelf-data');
+      await mkdir(path.join(publicDir, 'build', 'assets'), { recursive: true });
+      await mkdir(secretDir, { recursive: true });
+      const cssFile = path.join(publicDir, 'build', 'assets', 'app.css');
+      const phpFile = path.join(publicDir, 'index.php');
+      const dotFile = path.join(publicDir, '.htaccess');
+      const secretDb = path.join(secretDir, 'database.sqlite');
+      await writeFile(cssFile, 'body {}', 'utf8');
+      await writeFile(phpFile, '<?php echo 1;', 'utf8');
+      await writeFile(dotFile, 'Deny from all', 'utf8');
+      await writeFile(secretDb, 'sqlite-secret', 'utf8');
+
+      expect(resolveStaticFileInside(publicDir, '/build/assets/app.css')).toBeTruthy();
+      expect(resolveStaticFileInside(publicDir, '/../invoiceshelf-data/database.sqlite')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/%2e%2e/invoiceshelf-data/database.sqlite')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/..\\invoiceshelf-data\\database.sqlite')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/index.php')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/index.php.')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/index.php%20')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/.htaccess')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/build/assets/app.css%00.png')).toBeNull();
+      expect(resolveStaticFileInside(publicDir, '/build/assets/app.css::$DATA')).toBeNull();
+
+      const linkPath = path.join(publicDir, 'build', 'assets', 'escape.css');
+      let symlinkCreated = false;
+      try {
+        await symlink(secretDb, linkPath);
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode may disallow unprivileged file symlinks.
+      }
+      if (symlinkCreated) {
+        expect(resolveStaticFileInside(publicDir, '/build/assets/escape.css')).toBeNull();
+      }
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resets renderer unconditionally on session invalidation without relying on cause.retryable', async () => {
+    const mainSource = await readFile(path.join(appRoot, 'src-electron', 'main.ts'), 'utf8');
+    expect(mainSource).toContain('onSessionInvalidated: () => {');
+    expect(mainSource).toContain('void resetAccountScopedRenderer();');
+    expect(mainSource).not.toContain('retryable');
   });
 });

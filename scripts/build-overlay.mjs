@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -10,12 +10,16 @@ const nimiOutDir = path.join(outDir, '_nimi');
 
 const manifestYaml = await readFile(path.join(appRoot, 'nimi.app.yaml'), 'utf8');
 const parsedManifest = parseAppManifestV2(manifestYaml);
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction =
+  process.env.NODE_ENV === 'production'
+  || process.env.NIMI_APP_PRODUCTION === 'true'
+  || process.argv.includes('--production');
 const shellBootstrap = projectShellBootstrapFromManifest(parsedManifest, {
   carrier: 'native',
   ...(isProduction ? {} : { shellVersion: 'dev' }),
 });
 
+await rm(outDir, { recursive: true, force: true });
 await mkdir(nimiOutDir, { recursive: true });
 
 await build({

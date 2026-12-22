@@ -62,18 +62,48 @@ if ($publicDir === false) {
     exit;
 }
 
-$rawPath = parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
-$requestPath = is_string($rawPath) && $rawPath !== '' ? $rawPath : '/';
-$decodedPath = rawurldecode($requestPath);
+if ($dataDirReal !== false) {
+    $publicPrefix = $publicDir . DIRECTORY_SEPARATOR;
+    $dataInsidePublic = PHP_OS_FAMILY === 'Windows'
+        ? (strcasecmp($dataDirReal, $publicDir) === 0 || stripos($dataDirReal, $publicPrefix) === 0)
+        : ($dataDirReal === $publicDir || str_starts_with($dataDirReal, $publicPrefix));
+    if ($dataInsidePublic) {
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Unable to run InvoiceShelf: INVOICESHELF_DATA_DIR must not reside inside public/.';
+        exit;
+    }
+}
 
-if (strpos($decodedPath, "\0") !== false) {
+$rawUri = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+$rawPath = $rawUri;
+$queryPos = strpos($rawPath, '?');
+if ($queryPos !== false) {
+    $rawPath = substr($rawPath, 0, $queryPos);
+}
+$hashPos = strpos($rawPath, '#');
+if ($hashPos !== false) {
+    $rawPath = substr($rawPath, 0, $hashPos);
+}
+$requestPath = $rawPath !== '' ? $rawPath : '/';
+$decodedPath = rawurldecode($requestPath);
+$rawLower = strtolower($requestPath);
+
+if (
+    strpos($decodedPath, "\0") !== false
+    || strpos($decodedPath, '\\') !== false
+    || strpos($rawLower, '%5c') !== false
+    || strpos($rawLower, '%00') !== false
+    || strpos($decodedPath, ':') !== false
+    || preg_match('#(^|/)\.\.(/|$)#', $decodedPath) === 1
+) {
     http_response_code(400);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Bad Request';
     exit;
 }
 
-$normalizedPath = '/' . ltrim(str_replace('\\', '/', $decodedPath), '/');
+$normalizedPath = '/' . ltrim($decodedPath, '/');
 $lowerPath = strtolower($normalizedPath);
 
 /**
@@ -499,7 +529,7 @@ if ($normalizedPath === '/_nimi/api/billing-snapshot') {
     exit;
 }
 
-// 3. Security deny-list protecting sensitive Laravel & SQLite files
+// 3. Security deny-list protecting sensitive Laravel, PHP, & SQLite files
 $blockedPrefixes = [
     '/app/',
     '/bootstrap/',
@@ -514,8 +544,14 @@ $blockedPrefixes = [
     '/src-electron/',
     '/src-nimi/',
 ];
+$blockedStaticExtensions = [
+    'php', 'phtml', 'phar', 'php5', 'php7', 'php8', 'inc',
+    'htaccess', 'htpasswd', 'ini', 'db', 'db-wal', 'db-shm', 'db-journal',
+    'sqlite', 'sqlite3', 'sql', 'log', 'env', 'sh', 'bat', 'cmd', 'exe', 'dll',
+];
+$trimmedLowerPath = rtrim($lowerPath, ". \t");
 foreach ($blockedPrefixes as $prefix) {
-    if (str_starts_with($lowerPath, $prefix) || $lowerPath === rtrim($prefix, '/')) {
+    if (str_starts_with($lowerPath, $prefix) || $trimmedLowerPath === rtrim($prefix, '/')) {
         http_response_code(403);
         header('Content-Type: text/plain; charset=utf-8');
         echo 'Forbidden';
@@ -523,8 +559,13 @@ foreach ($blockedPrefixes as $prefix) {
     }
 }
 if (
-    in_array($lowerPath, ['/.env', '/.env.example', '/artisan', '/composer.json', '/composer.lock', '/php.ini', '/php-errors.log', '/.htaccess'], true)
-    || preg_match('/\.(db|sqlite|sqlite3|ini|log|env)$/i', $lowerPath) === 1
+    str_contains($lowerPath, '/.')
+    || in_array(
+        $trimmedLowerPath,
+        ['/.env', '/.env.example', '/artisan', '/composer.json', '/composer.lock', '/php.ini', '/php-errors.log', '/.htaccess', '/.htpasswd', '/web.config'],
+        true,
+    )
+    || preg_match('/\.(php|phtml|phar|php5|php7|php8|inc|htaccess|htpasswd|ini|db|db-wal|db-shm|db-journal|sqlite|sqlite3|sql|log|env|sh|bat|cmd|exe|dll)$/i', $trimmedLowerPath) === 1
 ) {
     http_response_code(403);
     header('Content-Type: text/plain; charset=utf-8');
@@ -533,23 +574,67 @@ if (
 }
 
 /**
- * Helper to stream a static file safely from an isolated storage directory.
+ * Resolve a static file with strict canonical realpath containment and segment validation.
  */
-function nimi_serve_static_file(string $baseDir, string $relPath): bool
+function nimi_resolve_safe_static_file(string $baseDir, string $relPath, array $blockedExtensions): ?string
 {
     $baseReal = realpath($baseDir);
     if ($baseReal === false) {
-        return false;
+        return null;
     }
-    $candidate = realpath($baseReal . DIRECTORY_SEPARATOR . ltrim($relPath, '/'));
+    $trimmedRel = ltrim($relPath, '/');
+    if ($trimmedRel === '') {
+        return null;
+    }
+    $segments = explode('/', $trimmedRel);
+    if (count($segments) === 0) {
+        return null;
+    }
+    foreach ($segments as $segment) {
+        if (
+            $segment === ''
+            || $segment === '.'
+            || $segment === '..'
+            || str_starts_with($segment, '.')
+            || str_contains($segment, ':')
+            || str_ends_with($segment, '.')
+            || str_ends_with($segment, ' ')
+        ) {
+            return null;
+        }
+    }
+    $expectedPath = $baseReal . DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, $segments);
+    $candidate = realpath($expectedPath);
     if ($candidate === false || !is_file($candidate)) {
-        return false;
+        return null;
     }
     $prefix = $baseReal . DIRECTORY_SEPARATOR;
     $within = PHP_OS_FAMILY === 'Windows'
         ? stripos($candidate, $prefix) === 0
         : str_starts_with($candidate, $prefix);
-    if (!$within || str_ends_with(strtolower($candidate), '.php')) {
+    $canonicalMatches = PHP_OS_FAMILY === 'Windows'
+        ? strcasecmp($candidate, $expectedPath) === 0
+        : $candidate === $expectedPath;
+    $candidateBase = basename($candidate);
+    $candidateExt = strtolower(pathinfo($candidate, PATHINFO_EXTENSION));
+    if (
+        !$within
+        || !$canonicalMatches
+        || str_starts_with($candidateBase, '.')
+        || in_array($candidateExt, $blockedExtensions, true)
+    ) {
+        return null;
+    }
+    return $candidate;
+}
+
+/**
+ * Helper to stream a static file safely from an isolated storage directory.
+ */
+function nimi_serve_static_file(string $baseDir, string $relPath, array $blockedExtensions): bool
+{
+    $candidate = nimi_resolve_safe_static_file($baseDir, $relPath, $blockedExtensions);
+    if ($candidate === null) {
         return false;
     }
     $ext = strtolower(pathinfo($candidate, PATHINFO_EXTENSION));
@@ -583,28 +668,22 @@ function nimi_serve_static_file(string $baseDir, string $relPath): bool
 if ($dataDirReal !== false && (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' || ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'HEAD')) {
     if (str_starts_with($normalizedPath, '/storage/')) {
         $rel = substr($normalizedPath, strlen('/storage/'));
-        if (nimi_serve_static_file($dataDirReal . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'public', $rel)) {
+        if (nimi_serve_static_file($dataDirReal . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'public', $rel, $blockedStaticExtensions)) {
             exit;
         }
     }
     if (str_starts_with($normalizedPath, '/media/')) {
         $rel = substr($normalizedPath, strlen('/media/'));
-        if (nimi_serve_static_file($dataDirReal . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'media', $rel)) {
+        if (nimi_serve_static_file($dataDirReal . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'media', $rel, $blockedStaticExtensions)) {
             exit;
         }
     }
 }
 
 // 5. Serve static non-PHP files directly from public/ (including Vite public/build/* assets)
-if ($normalizedPath !== '/' && !str_ends_with($lowerPath, '.php')) {
-    $candidate = realpath($publicDir . DIRECTORY_SEPARATOR . ltrim($normalizedPath, '/'));
-    $publicPrefix = $publicDir . DIRECTORY_SEPARATOR;
-    $withinPublic = $candidate !== false && (
-        PHP_OS_FAMILY === 'Windows'
-            ? stripos($candidate, $publicPrefix) === 0
-            : str_starts_with($candidate, $publicPrefix)
-    );
-    if ($withinPublic && is_file($candidate)) {
+if ($normalizedPath !== '/') {
+    $safePublicCandidate = nimi_resolve_safe_static_file($publicDir, $normalizedPath, $blockedStaticExtensions);
+    if ($safePublicCandidate !== null) {
         return false;
     }
 }

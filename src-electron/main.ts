@@ -1,12 +1,17 @@
 import path from 'node:path';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, session, webContents } from 'electron';
 import { configureNimiElectronAppHostProfile } from '@nimiplatform/kit/shell/electron/host-profile';
+import type { NimiElectronAppBusinessServices } from '@nimiplatform/kit/shell/electron/main';
 import {
+  hasUnsafeRawRequestPath,
   InvoiceShelfBackend,
   isInvoiceShelfApiPath,
   isInvoiceShelfBlockedStaticPath,
+  renderBackendErrorPageHtml,
+  resolveInvoiceShelfAppRoot,
+  resolveStaticFileInside,
 } from './backend.js';
 import { BillingCompanion } from './billing-companion.js';
 
@@ -54,8 +59,12 @@ const rendererUrl = developmentRendererUrl || productionRendererUrl;
 const allowedRendererUrls = [rendererUrl];
 
 let resettingRenderer = false;
+let resettingRendererPromise: Promise<void> | undefined;
 let quitting = false;
 let backend: InvoiceShelfBackend | undefined;
+let backendStartupError: string | null = null;
+let backendStartPromise: Promise<void> | undefined;
+let activeSessionServices: NimiElectronAppBusinessServices | undefined;
 let companion: BillingCompanion | undefined;
 
 app.setName('InvoiceShelf');
@@ -78,28 +87,70 @@ protocol.registerSchemesAsPrivileged([
   NIMI_ELECTRON_APP_ASSET_PROTOCOL_REGISTRATION,
 ]);
 
-function resolveStaticFileInside(baseDir: string, urlPathname: string): string | null {
-  let decoded: string;
+function startCompanionIfReady(): void {
+  companion?.stop();
+  companion = undefined;
+  if (!activeSessionServices || !backend || backendStartupError || quitting) {
+    return;
+  }
+  const nextCompanion = new BillingCompanion(activeSessionServices.integration, backend);
+  companion = nextCompanion;
+  void nextCompanion.serve().catch((error: unknown) => {
+    process.stderr.write(
+      `[invoiceshelf-billing-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+    );
+  });
+}
+
+async function startInvoiceShelfBackend(rendererOrigin: string): Promise<void> {
+  if (backendStartPromise) {
+    return backendStartPromise;
+  }
+  const task = (async () => {
+    companion?.stop();
+    companion = undefined;
+    backend?.stop();
+    backend = undefined;
+    backendStartupError = null;
+
+    const nextBackend = new InvoiceShelfBackend({
+      appRoot,
+      userDataDir: app.getPath('userData'),
+      packaged: IS_PRODUCTION_BUNDLE,
+      rendererOrigin,
+      injectNimiOverlay: true,
+      autoSetupLocalUser: true,
+      autoLoginLocalUser: true,
+    });
+    backend = nextBackend;
+
+    try {
+      const { systemInfo } = await nextBackend.waitForReady();
+      if (backend !== nextBackend || quitting) {
+        nextBackend.stop();
+        return;
+      }
+      process.stdout.write(
+        `[invoiceshelf-backend] Ready: InvoiceShelf ${systemInfo.invoiceshelf_version} (PHP ${systemInfo.php_version}, SQLite ${systemInfo.sqlite_version})\n`,
+      );
+      startCompanionIfReady();
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[invoiceshelf-backend] ${message}\n`);
+      nextBackend.stop();
+      if (backend === nextBackend) {
+        backend = undefined;
+        backendStartupError = message;
+      }
+    }
+  })();
+  backendStartPromise = task;
   try {
-    decoded = decodeURIComponent(urlPathname);
-  } catch {
-    return null;
-  }
-  if (decoded.includes('\0') || isInvoiceShelfBlockedStaticPath(decoded)) {
-    return null;
-  }
-  const resolved = path.resolve(baseDir, `.${decoded}`);
-  const normalizedBase = path.resolve(baseDir);
-  const within = process.platform === 'win32'
-    ? resolved.toLowerCase().startsWith(`${normalizedBase.toLowerCase()}${path.sep}`)
-    : resolved.startsWith(`${normalizedBase}${path.sep}`);
-  if (!within || !existsSync(resolved)) {
-    return null;
-  }
-  try {
-    return statSync(resolved).isFile() ? resolved : null;
-  } catch {
-    return null;
+    await task;
+  } finally {
+    if (backendStartPromise === task) {
+      backendStartPromise = undefined;
+    }
   }
 }
 
@@ -190,25 +241,38 @@ void app.whenReady().then(async () => {
   }
 
   const renderer = new URL(rendererUrl);
-  backend = new InvoiceShelfBackend({
-    appRoot,
-    userDataDir: app.getPath('userData'),
-    packaged: IS_PRODUCTION_BUNDLE,
-    rendererOrigin: renderer.origin,
-    injectNimiOverlay: true,
-    autoSetupLocalUser: true,
-    autoLoginLocalUser: true,
-  });
-  void backend.waitForReady().then(
-    ({ systemInfo }) => {
-      process.stdout.write(
-        `[invoiceshelf-backend] Ready: InvoiceShelf ${systemInfo.invoiceshelf_version} (PHP ${systemInfo.php_version}, SQLite ${systemInfo.sqlite_version})\n`,
+  const dataDir = path.join(app.getPath('userData'), 'invoiceshelf-data');
+  const phpErrorLogPath = path.join(dataDir, 'php-errors.log');
+
+  const makeBackendErrorResponse = (pathname: string, message: string): Response => {
+    if (isInvoiceShelfApiPath(pathname)) {
+      return Response.json(
+        { error: message },
+        {
+          status: 503,
+          headers: {
+            'content-security-policy': "sandbox; default-src 'none'",
+            'x-content-type-options': 'nosniff',
+          },
+        },
       );
-    },
-    (error: unknown) => {
-      process.stderr.write(`[invoiceshelf-backend] ${error instanceof Error ? error.message : String(error)}\n`);
-    },
-  );
+    }
+    return new Response(
+      renderBackendErrorPageHtml({
+        message,
+        logPath: phpErrorLogPath,
+      }),
+      {
+        status: 503,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'no-store',
+        },
+      },
+    );
+  };
 
   registerNimiElectronAppBridge({
     chromeHost,
@@ -217,28 +281,19 @@ void app.whenReady().then(async () => {
     assetMediaPlatform: { protocol, webRequest: session.defaultSession.webRequest, webContents },
     ipcMain,
     onSessionReady: (services) => {
-      companion?.stop();
-      if (!backend) {
-        return;
-      }
-      const nextCompanion = new BillingCompanion(services.integration, backend);
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[invoiceshelf-billing-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
-      });
+      activeSessionServices = services;
+      startCompanionIfReady();
     },
     onSessionInvalidated: () => {
       companion?.stop();
       companion = undefined;
-      resetAccountScopedRenderer();
+      activeSessionServices = undefined;
+      void resetAccountScopedRenderer();
     },
   });
 
   const overlayBaseDir = path.join(appRoot, 'dist', 'renderer');
-  const publicDir = backend.getPublicDir();
-  const dataDir = backend.getDataDir();
+  const publicDir = path.join(resolveInvoiceShelfAppRoot(appRoot, IS_PRODUCTION_BUNDLE), 'public');
   const storagePublicDir = path.join(dataDir, 'storage', 'app', 'public');
   const storageMediaDir = path.join(dataDir, 'storage', 'app', 'media');
 
@@ -246,6 +301,31 @@ void app.whenReady().then(async () => {
     const url = new URL(request.url);
     if (url.host !== renderer.host) {
       return new Response(null, { status: 403 });
+    }
+
+    if (hasUnsafeRawRequestPath(url.pathname)) {
+      return new Response('Bad Request', {
+        status: 400,
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
+
+    if (url.pathname === '/_nimi/retry-backend') {
+      if (request.method !== 'POST') {
+        return new Response(null, { status: 405 });
+      }
+      const origin = request.headers.get('origin');
+      if ((origin && origin !== renderer.origin) || request.headers.get('sec-fetch-site') === 'cross-site') {
+        return new Response(null, { status: 403 });
+      }
+      await startInvoiceShelfBackend(renderer.origin);
+      return new Response(null, {
+        status: 303,
+        headers: { location: `${renderer.origin}/` },
+      });
     }
 
     // Serve our on-demand Nimi overlay assets under /_nimi/* (except /_nimi/api/* and /_nimi/session-bootstrap)
@@ -297,10 +377,10 @@ void app.whenReady().then(async () => {
       }
     }
 
-    if (!backend) {
-      return Response.json(
-        { error: 'InvoiceShelf local PHP + Laravel + SQLite service is not running.' },
-        { status: 503 },
+    if (!backend || backendStartupError) {
+      return makeBackendErrorResponse(
+        url.pathname,
+        backendStartupError || 'InvoiceShelf local PHP + Laravel + SQLite service is not running.',
       );
     }
 
@@ -316,15 +396,16 @@ void app.whenReady().then(async () => {
       await persistProtocolSetCookies(renderer.origin, response.headers);
       return response;
     } catch (error) {
-      process.stderr.write(`[invoiceshelf-proxy] ${error instanceof Error ? error.message : String(error)}\n`);
-      return Response.json(
-        { error: 'InvoiceShelf local PHP + Laravel + SQLite service is starting or temporarily unavailable.' },
-        { status: 503 },
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[invoiceshelf-proxy] ${message}\n`);
+      return makeBackendErrorResponse(
+        url.pathname,
+        `InvoiceShelf local PHP + Laravel + SQLite service is temporarily unavailable: ${message}`,
       );
     }
   });
 
-  await backend.waitForReady();
+  await startInvoiceShelfBackend(renderer.origin);
   await createMainWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -341,28 +422,44 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
+  activeSessionServices = undefined;
   companion?.stop();
   companion = undefined;
   backend?.stop();
   backend = undefined;
 });
 
-function resetAccountScopedRenderer(): void {
+async function resetAccountScopedRenderer(): Promise<void> {
+  if (quitting) {
+    return;
+  }
+  if (resettingRendererPromise) {
+    return resettingRendererPromise;
+  }
   const windows = BrowserWindow.getAllWindows();
-  if (quitting || windows.length === 0) {
+  if (windows.length === 0) {
     return;
   }
   resettingRenderer = true;
-  try {
-    for (const win of windows) {
-      win.destroy();
-    }
-    void createMainWindow().catch((error: unknown) => {
+  const task = (async () => {
+    try {
+      for (const win of windows) {
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      }
+      if (!quitting) {
+        await createMainWindow();
+      }
+    } catch (error: unknown) {
       process.stderr.write(`[nimi-app-session-reset] ${error instanceof Error ? error.message : String(error)}\n`);
-    });
-  } finally {
-    resettingRenderer = false;
-  }
+    } finally {
+      resettingRenderer = false;
+      resettingRendererPromise = undefined;
+    }
+  })();
+  resettingRendererPromise = task;
+  return task;
 }
 
 async function createMainWindow(): Promise<void> {

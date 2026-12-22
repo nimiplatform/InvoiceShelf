@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,20 +27,59 @@ const MIME_TYPES = {
   '.png': 'image/png',
 };
 
+function resolveDevStaticFile(baseDir, rawPathname) {
+  const rawLower = rawPathname.toLowerCase();
+  if (rawLower.includes('%5c') || rawLower.includes('%00') || rawPathname.includes('\\')) {
+    return null;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return null;
+  }
+  if (!decoded.startsWith('/') || decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) {
+    return null;
+  }
+  const normalized = decoded === '/' ? '/index.html' : decoded;
+  const segments = normalized.slice(1).split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.startsWith('.') || segment.endsWith('.') || segment.endsWith(' ')) {
+      return null;
+    }
+  }
+  let realBase;
+  let realCandidate;
+  try {
+    realBase = realpathSync(baseDir);
+    realCandidate = realpathSync(path.join(realBase, ...segments));
+  } catch {
+    return null;
+  }
+  const relative = path.relative(realBase, realCandidate);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    return null;
+  }
+  try {
+    return statSync(realCandidate).isFile() ? realCandidate : null;
+  } catch {
+    return null;
+  }
+}
+
 const server = http.createServer((req, res) => {
   const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${DEV_PORT}`);
-  const pathname = reqUrl.pathname === '/' ? '/index.html' : decodeURIComponent(reqUrl.pathname);
-  const candidate = path.resolve(distRendererDir, `.${pathname}`);
-  const within = process.platform === 'win32'
-    ? candidate.toLowerCase().startsWith(`${distRendererDir.toLowerCase()}${path.sep}`)
-    : candidate.startsWith(`${distRendererDir}${path.sep}`);
-  if (!within || !existsSync(candidate) || !statSync(candidate).isFile()) {
+  const candidate = resolveDevStaticFile(distRendererDir, reqUrl.pathname);
+  if (!candidate) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
   const ext = path.extname(candidate).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'X-Content-Type-Options': 'nosniff',
+  });
   createReadStream(candidate).pipe(res);
 });
 

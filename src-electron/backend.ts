@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -64,7 +64,7 @@ const FORWARDED_REQUEST_HEADERS = [
   'referer',
 ] as const;
 
-const REQUIRED_WINDOWS_EXTENSIONS = [
+export const REQUIRED_WINDOWS_EXTENSIONS = [
   'fileinfo',
   'gd',
   'intl',
@@ -93,6 +93,33 @@ const PROTECTED_STATIC_PREFIXES = [
   '/src-nimi/',
 ] as const;
 
+const BLOCKED_STATIC_EXTENSIONS = new Set([
+  '.php',
+  '.phtml',
+  '.phar',
+  '.php5',
+  '.php7',
+  '.php8',
+  '.inc',
+  '.htaccess',
+  '.htpasswd',
+  '.ini',
+  '.db',
+  '.db-wal',
+  '.db-shm',
+  '.db-journal',
+  '.sqlite',
+  '.sqlite3',
+  '.sql',
+  '.log',
+  '.env',
+  '.sh',
+  '.bat',
+  '.cmd',
+  '.exe',
+  '.dll',
+]);
+
 export function isInvoiceShelfInternalApiPath(pathname: string): boolean {
   return pathname.startsWith('/_nimi/api/');
 }
@@ -101,24 +128,201 @@ export function isInvoiceShelfApiPath(pathname: string): boolean {
   return pathname.startsWith('/api/') || pathname.startsWith('/_nimi/api/');
 }
 
+function isPathWithinDir(targetPath: string, baseDir: string): boolean {
+  const prefix = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+  return process.platform === 'win32'
+    ? targetPath.toLowerCase().startsWith(prefix.toLowerCase())
+    : targetPath.startsWith(prefix);
+}
+
+export function hasUnsafeRawRequestPath(urlPathname: string): boolean {
+  if (!urlPathname || urlPathname.includes('\0') || urlPathname.includes('\\')) {
+    return true;
+  }
+  const rawLower = urlPathname.toLowerCase();
+  if (rawLower.includes('%5c') || rawLower.includes('%00')) {
+    return true;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPathname);
+  } catch {
+    return true;
+  }
+  if (!decoded.startsWith('/') || decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) {
+    return true;
+  }
+  return decoded.split('/').some((segment) => segment === '..');
+}
+
 export function isInvoiceShelfBlockedStaticPath(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
-  for (const prefix of PROTECTED_STATIC_PREFIXES) {
-    if (lower.startsWith(prefix) || lower === prefix.slice(0, -1)) {
+  if (!pathname || !pathname.startsWith('/') || pathname.includes('\0') || pathname.includes('\\') || pathname.includes(':')) {
+    return true;
+  }
+  const segments = pathname.split('/');
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i] ?? '';
+    if (seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.') || seg.endsWith(' ')) {
       return true;
     }
   }
-  return (
-    lower === '/.env'
-    || lower === '/.env.example'
-    || lower === '/artisan'
-    || lower === '/composer.json'
-    || lower === '/composer.lock'
-    || lower === '/php.ini'
-    || lower === '/php-errors.log'
-    || lower === '/.htaccess'
-    || /\.(?:php|db|sqlite|sqlite3|ini|log|env)$/iu.test(lower)
-  );
+  const lower = pathname.toLowerCase();
+  const trimmedLower = lower.replace(/[. \t]+$/u, '');
+  for (const prefix of PROTECTED_STATIC_PREFIXES) {
+    if (lower.startsWith(prefix) || trimmedLower === prefix.slice(0, -1)) {
+      return true;
+    }
+  }
+  if (
+    trimmedLower === '/.env'
+    || trimmedLower === '/.env.example'
+    || trimmedLower === '/artisan'
+    || trimmedLower === '/composer.json'
+    || trimmedLower === '/composer.lock'
+    || trimmedLower === '/php.ini'
+    || trimmedLower === '/php-errors.log'
+    || trimmedLower === '/.htaccess'
+    || trimmedLower === '/.htpasswd'
+    || trimmedLower === '/web.config'
+  ) {
+    return true;
+  }
+  const ext = path.posix.extname(trimmedLower);
+  return BLOCKED_STATIC_EXTENSIONS.has(ext);
+}
+
+export function resolveStaticFileInside(baseDir: string, urlPathname: string): string | null {
+  if (!urlPathname.startsWith('/') || urlPathname === '/' || hasUnsafeRawRequestPath(urlPathname)) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPathname);
+  } catch {
+    return null;
+  }
+  const segments = decoded.slice(1).split('/');
+  if (segments.length === 0) {
+    return null;
+  }
+  for (const segment of segments) {
+    if (
+      !segment
+      || segment === '.'
+      || segment === '..'
+      || segment.startsWith('.')
+      || segment.endsWith('.')
+      || segment.endsWith(' ')
+    ) {
+      return null;
+    }
+  }
+
+  let realBase: string;
+  try {
+    realBase = realpathSync(baseDir);
+  } catch {
+    return null;
+  }
+
+  const candidate = path.join(realBase, ...segments);
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync(candidate);
+  } catch {
+    return null;
+  }
+
+  if (!isPathWithinDir(realCandidate, realBase)) {
+    return null;
+  }
+  const relative = path.relative(realBase, realCandidate);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    return null;
+  }
+
+  const relPosix = `/${relative.split(path.sep).join('/')}`;
+  if (isInvoiceShelfBlockedStaticPath(relPosix)) {
+    return null;
+  }
+
+  const baseName = path.basename(realCandidate);
+  const ext = path.extname(realCandidate).toLowerCase();
+  if (baseName.startsWith('.') || BLOCKED_STATIC_EXTENSIONS.has(ext)) {
+    return null;
+  }
+
+  try {
+    return statSync(realCandidate).isFile() ? realCandidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&#39;');
+}
+
+export function renderBackendErrorPageHtml(details: {
+  readonly title?: string;
+  readonly message: string;
+  readonly logPath?: string;
+  readonly retryPath?: string;
+}): string {
+  const title = details.title?.trim() || 'InvoiceShelf local service could not start';
+  const message = details.message.trim() || 'InvoiceShelf local PHP + Laravel + SQLite service is currently unavailable.';
+  const retryPath = details.retryPath?.trim() || '/_nimi/retry-backend';
+  const logBlock = details.logPath
+    ? `<p class="meta">PHP error log: <code>${escapeHtml(details.logPath)}</code></p>`
+    : '';
+
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${escapeHtml(title)} — InvoiceShelf</title>`,
+    '<style>',
+    ':root { color-scheme: light dark; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }',
+    'body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f8fafc; color: #0f172a; }',
+    '.card { width: min(640px, 100%); background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 24px 28px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08); }',
+    'h1 { margin: 0 0 12px; font-size: 20px; line-height: 1.3; }',
+    'p { margin: 0 0 12px; line-height: 1.5; font-size: 14px; }',
+    'pre { margin: 0 0 16px; padding: 12px; border-radius: 8px; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; white-space: pre-wrap; word-break: break-word; font-size: 13px; }',
+    '.meta { color: #475569; font-size: 13px; }',
+    'code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }',
+    '.actions { display: flex; gap: 10px; margin-top: 16px; }',
+    'button { border: 0; border-radius: 8px; padding: 9px 16px; font-size: 14px; font-weight: 600; background: #4c3cd6; color: #ffffff; cursor: pointer; }',
+    'button:hover { background: #3d2ec4; }',
+    '@media (prefers-color-scheme: dark) {',
+    '  body { background: #0f172a; color: #f1f5f9; }',
+    '  .card { background: #1e293b; border-color: #334155; }',
+    '  pre { background: #450a0a; color: #fecaca; border-color: #7f1d1d; }',
+    '  .meta { color: #94a3b8; }',
+    '}',
+    '</style>',
+    '</head>',
+    '<body>',
+    '<main class="card" role="alert">',
+    `<h1>${escapeHtml(title)}</h1>`,
+    '<p>InvoiceShelf could not start its local embedded PHP + Laravel + SQLite service. Your existing local billing database (<code>database.sqlite</code>) has not been modified or removed.</p>',
+    `<pre>${escapeHtml(message)}</pre>`,
+    logBlock,
+    '<p class="meta">Check that the bundled PHP runtime, required extensions, and Composer vendor packages are intact, or retry starting the local service below.</p>',
+    `<form class="actions" method="post" action="${escapeHtml(retryPath)}">`,
+    '<button type="submit">Retry Startup</button>',
+    '</form>',
+    '</main>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
 }
 
 function escapeIniValue(value: string): string {
@@ -129,26 +333,55 @@ function toPosixPath(value: string): string {
   return value.replace(/\\/gu, '/');
 }
 
-export function resolvePhpBinaryPath(appRoot: string, packaged: boolean, explicitBin?: string): string {
-  if (explicitBin && existsSync(explicitBin)) {
-    return explicitBin;
+export function resolvePhpBinaryPath(
+  appRoot: string,
+  packaged: boolean,
+  explicitBin?: string,
+  resourcesPath = process.resourcesPath,
+): string {
+  if (explicitBin !== undefined) {
+    const trimmed = explicitBin.trim();
+    if (!trimmed || !existsSync(trimmed)) {
+      throw new Error(`Configured InvoiceShelf PHP binary was not found at ${trimmed || '(empty path)'}.`);
+    }
+    return trimmed;
   }
   const envBin = process.env.INVOICESHELF_PHP_BIN?.trim();
-  if (envBin && existsSync(envBin)) {
+  if (envBin) {
+    if (!existsSync(envBin)) {
+      throw new Error(`INVOICESHELF_PHP_BIN points to a missing PHP binary: ${envBin}.`);
+    }
     return envBin;
   }
 
   const exeName = process.platform === 'win32' ? 'php.exe' : 'php';
   if (packaged) {
-    const bundled = path.join(process.resourcesPath, 'invoiceshelf-runtime', 'php', exeName);
-    if (existsSync(bundled)) {
-      return bundled;
+    const bundledRoot = path.join(resourcesPath, 'invoiceshelf-runtime', 'php');
+    const bundledCandidates = process.platform === 'win32'
+      ? [path.join(bundledRoot, 'php.exe')]
+      : [path.join(bundledRoot, 'php'), path.join(bundledRoot, 'bin', 'php')];
+    for (const candidate of bundledCandidates) {
+      if (existsSync(candidate)) {
+        return candidate;
+      }
     }
+    throw new Error(
+      `Bundled InvoiceShelf PHP runtime was not found at ${bundledCandidates[0]}. Reinstall InvoiceShelf or rebuild this target with a self-contained PHP runtime.`,
+    );
   }
 
-  const localBundled = path.join(appRoot, '.nimi', 'local', 'php', exeName);
-  if (existsSync(localBundled)) {
-    return localBundled;
+  const localCandidates = process.platform === 'win32'
+    ? [path.join(appRoot, '.nimi', 'local', 'php', 'php.exe')]
+    : [
+        path.join(appRoot, '.nimi', 'local', 'php-darwin-arm64', 'php'),
+        path.join(appRoot, '.nimi', 'local', 'php-darwin-arm64', 'bin', 'php'),
+        path.join(appRoot, '.nimi', 'local', 'php', 'php'),
+        path.join(appRoot, '.nimi', 'local', 'php', 'bin', 'php'),
+      ];
+  for (const localBundled of localCandidates) {
+    if (existsSync(localBundled)) {
+      return localBundled;
+    }
   }
 
   if (process.platform === 'win32') {
@@ -208,9 +441,13 @@ export function resolveInvoiceShelfBootstrapPath(appRoot: string, packaged: bool
   return path.join(appRoot, 'src-electron', 'invoiceshelf-bootstrap.php');
 }
 
-export function buildPhpIniContent(phpBin: string, dataDir: string): string {
+export function buildPhpIniContent(
+  phpBin: string,
+  dataDir: string,
+  options: { readonly packaged?: boolean } = {},
+): string {
   const phpDir = path.dirname(phpBin);
-  const extDir = path.join(phpDir, 'ext');
+  const isWindowsPhp = process.platform === 'win32' || phpBin.toLowerCase().endsWith('.exe');
   const sessionsDir = path.join(dataDir, 'storage', 'framework', 'sessions');
   const lines = [
     '[PHP]',
@@ -229,12 +466,37 @@ export function buildPhpIniContent(phpBin: string, dataDir: string): string {
     'date.timezone = "UTC"',
   ];
 
-  if (existsSync(extDir)) {
-    lines.push(`extension_dir = "${escapeIniValue(extDir)}"`);
-    for (const ext of REQUIRED_WINDOWS_EXTENSIONS) {
-      const dllPath = path.join(extDir, `php_${ext}.dll`);
-      if (existsSync(dllPath)) {
-        lines.push(`extension=${ext}`);
+  if (isWindowsPhp) {
+    const extDir = path.join(phpDir, 'ext');
+    if (options.packaged && !existsSync(extDir)) {
+      throw new Error(`Bundled Windows PHP extensions directory is missing at ${extDir}.`);
+    }
+    if (existsSync(extDir)) {
+      const missing: string[] = [];
+      lines.push(`extension_dir = "${escapeIniValue(extDir)}"`);
+      for (const ext of REQUIRED_WINDOWS_EXTENSIONS) {
+        const dllName = `php_${ext}.dll`;
+        const dllPath = path.join(extDir, dllName);
+        if (existsSync(dllPath)) {
+          lines.push(`extension=${ext}`);
+        } else if (options.packaged) {
+          missing.push(dllName);
+        }
+      }
+      if (missing.length > 0) {
+        throw new Error(`Bundled Windows PHP is missing required extension DLL(s) in ${extDir}: ${missing.join(', ')}`);
+      }
+    }
+  } else {
+    const candidateExtDirs = [path.join(phpDir, 'ext'), path.join(phpDir, '..', 'ext')];
+    const extDir = candidateExtDirs.find((dir) => existsSync(dir));
+    if (extDir) {
+      const sharedExts = REQUIRED_WINDOWS_EXTENSIONS.filter((ext) => existsSync(path.join(extDir, `${ext}.so`)));
+      if (sharedExts.length > 0) {
+        lines.push(`extension_dir = "${escapeIniValue(extDir)}"`);
+        for (const ext of sharedExts) {
+          lines.push(`extension=${ext}.so`);
+        }
       }
     }
   }
@@ -296,6 +558,7 @@ export function buildLaravelEnvContent(options: {
     'FILESYSTEM_DISK=local',
     'MEDIA_DISK=local',
     `INVOICESHELF_MEDIA_ROOT="${toPosixPath(options.mediaRoot)}"`,
+    'MAIL_MAILER=log',
     'LOG_CHANNEL=single',
     'LOG_LEVEL=warning',
     '',
@@ -376,8 +639,13 @@ export class InvoiceShelfBackend {
     return this.child?.pid;
   }
 
-  private buildBasePhpEnv(dataDir: string): Record<string, string | undefined> {
+  private buildBasePhpEnv(dataDir: string, phpBin: string): Record<string, string | undefined> {
     const cacheDir = path.join(dataDir, 'cache');
+    const phpDir = path.dirname(phpBin);
+    const basePath = process.env.PATH ?? '';
+    const phpPathEnv = phpDir && phpDir !== '.'
+      ? (basePath ? `${phpDir}${path.delimiter}${basePath}` : phpDir)
+      : basePath;
     return {
       HOME: process.env.HOME,
       USERPROFILE: process.env.USERPROFILE,
@@ -385,7 +653,8 @@ export class InvoiceShelfBackend {
       TEMP: process.env.TEMP,
       TMP: process.env.TMP,
       TMPDIR: process.env.TMPDIR,
-      PATH: process.env.PATH,
+      PATH: phpPathEnv,
+      PHP_INI_SCAN_DIR: '',
       TZ: process.env.TZ || 'UTC',
       INVOICESHELF_APP_ROOT: this.laravelRoot,
       INVOICESHELF_DATA_DIR: dataDir,
@@ -455,7 +724,11 @@ export class InvoiceShelfBackend {
 
     const phpBin = resolvePhpBinaryPath(this.options.appRoot, this.options.packaged, this.options.phpBin);
     const phpIniPath = path.join(dataDir, 'php.ini');
-    await writeFile(phpIniPath, buildPhpIniContent(phpBin, dataDir), { encoding: 'utf8', mode: 0o600 });
+    await writeFile(
+      phpIniPath,
+      buildPhpIniContent(phpBin, dataDir, { packaged: this.options.packaged }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
 
     return { dataDir, dbPath, envPath, phpIniPath, phpBin };
   }
@@ -468,11 +741,11 @@ export class InvoiceShelfBackend {
     label: string,
   ): Promise<{ stdout: string; stderr: string }> {
     return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(phpBin, ['-c', phpIniPath, ...args], {
+      const child = spawn(phpBin, ['-n', '-c', phpIniPath, ...args], {
         cwd: this.laravelRoot,
         stdio: 'pipe',
         windowsHide: true,
-        env: this.buildBasePhpEnv(dataDir),
+        env: this.buildBasePhpEnv(dataDir, phpBin),
       });
 
       let stdout = '';
@@ -518,8 +791,16 @@ export class InvoiceShelfBackend {
     const autoloadPath = path.join(this.laravelRoot, 'vendor', 'autoload.php');
     if (!existsSync(autoloadPath)) {
       throw new Error(
-        `Upstream InvoiceShelf Composer packages not found at ${autoloadPath}. Run pnpm run build:invoiceshelf-runtime first.`,
+        `Upstream InvoiceShelf Composer packages not found at ${autoloadPath}. Run "pnpm run build:invoiceshelf-runtime" (or "composer install --no-dev") first.`,
       );
+    }
+    if (this.options.packaged) {
+      const viteManifestPath = path.join(this.publicDir, 'build', 'manifest.json');
+      if (!existsSync(viteManifestPath)) {
+        throw new Error(
+          `Bundled InvoiceShelf frontend assets not found at ${viteManifestPath}. Rebuild the InvoiceShelf production package.`,
+        );
+      }
     }
     const routerPath = resolveInvoiceShelfRouterPath(this.options.appRoot, this.options.packaged);
     if (!existsSync(routerPath)) {
@@ -572,12 +853,12 @@ export class InvoiceShelfBackend {
     // 3. Spawn real loopback PHP built-in server with our custom host-keyed Laravel router
     const child = spawn(
       phpBin,
-      ['-c', phpIniPath, '-S', `127.0.0.1:${port}`, '-t', this.publicDir, routerPath],
+      ['-n', '-c', phpIniPath, '-S', `127.0.0.1:${port}`, '-t', this.publicDir, routerPath],
       {
         cwd: this.laravelRoot,
         stdio: 'pipe',
         windowsHide: true,
-        env: this.buildBasePhpEnv(dataDir),
+        env: this.buildBasePhpEnv(dataDir, phpBin),
       },
     );
     this.child = child;
