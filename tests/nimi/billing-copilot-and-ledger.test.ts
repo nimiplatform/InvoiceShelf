@@ -1,15 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { NimiRequireRuntimeResult } from '@nimiplatform/app-shell';
+import type { NimiAppSessionSnapshot, NimiRequireRuntimeResult } from '@nimiplatform/app-shell';
 import {
   ASSISTANT_SLOT_ID,
   EZBOOKKEEPING_LEDGER_INTEGRATION_ID,
   EZBOOKKEEPING_RECORD_OPERATION,
   buildBillingCopilotMessages,
+  listEzBookkeepingTargets,
   recordInvoiceIncomeInEzBookkeeping,
   runBillingCopilotStream,
   type EzBookkeepingCatalogEntry,
   type InvoiceShelfLiveSnapshot,
 } from '../../src-nimi/billing-copilot.js';
+import {
+  attachInvoiceShelfScopeLifecycle,
+  resolveInvoiceShelfSnapshotViewKey,
+  type InvoiceShelfScopeResetReason,
+} from '../../src-nimi/scope-lifecycle.js';
 
 const SAMPLE_SNAPSHOT: InvoiceShelfLiveSnapshot = {
   asOf: '2026-12-19',
@@ -446,5 +452,246 @@ describe('ezBookkeeping ledger.record_transaction (income) & strict fail-closed 
         operation: EZBOOKKEEPING_RECORD_OPERATION,
       }),
     );
+  });
+
+  it('aborts in-flight Billing Copilot stream and ezBookkeeping calls cleanly on revocation/account switch without stale writes', async () => {
+    const streamCancel = vi.fn().mockResolvedValue(undefined);
+    let resolveStream!: (value: unknown) => void;
+    const streamTurn = vi.fn().mockImplementation(
+      () => new Promise((resolve) => {
+        resolveStream = resolve;
+      }),
+    );
+    const aiAbort = new AbortController();
+    const deltas: string[] = [];
+
+    const aiPromise = runBillingCopilotStream({
+      mode: 'aging-summary',
+      prompt: 'Summarize aging',
+      snapshot: SAMPLE_SNAPSHOT,
+      signal: aiAbort.signal,
+      onDelta: (t) => deltas.push(t),
+      requireRuntimeFn: vi.fn().mockResolvedValue({
+        ok: true,
+        scope: {
+          signal: new AbortController().signal,
+          client: { ai: { text: { streamTurn } } },
+        },
+      } as unknown as NimiRequireRuntimeResult),
+    });
+
+    await vi.waitFor(() => expect(streamTurn).toHaveBeenCalledTimes(1));
+    aiAbort.abort();
+    resolveStream({
+      cancel: streamCancel,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'delta', text: 'STALE BILLING LEAK' };
+        yield { type: 'completed' };
+      },
+    });
+
+    expect(await aiPromise).toEqual({ status: 'canceled', text: '' });
+    expect(streamCancel).toHaveBeenCalledTimes(1);
+    expect(deltas).toEqual([]);
+
+    // Aborted ezBookkeeping discovery/record before invoke must never invoke ledger
+    const ledgerAbort = new AbortController();
+    let resolveCatalog!: (value: unknown) => void;
+    const invoke = vi.fn();
+    const listCatalog = vi.fn().mockImplementation(
+      () => new Promise((resolve) => {
+        resolveCatalog = resolve;
+      }),
+    );
+    const reqRuntime = vi.fn().mockResolvedValue({
+      ok: true,
+      scope: {
+        signal: new AbortController().signal,
+        client: { integration: { listCatalog, invoke, getCall: vi.fn() } },
+      },
+    } as unknown as NimiRequireRuntimeResult);
+
+    const recordPromise = recordInvoiceIncomeInEzBookkeeping({
+      invoice: paidInvoice,
+      signal: ledgerAbort.signal,
+      requireRuntimeFn: reqRuntime,
+    });
+    await vi.waitFor(() => expect(listCatalog).toHaveBeenCalledTimes(1));
+    ledgerAbort.abort();
+    resolveCatalog([
+      {
+        targetRef: 'target:ezb-main',
+        integrationId: EZBOOKKEEPING_LEDGER_INTEGRATION_ID,
+        available: true,
+        permittedOperations: [EZBOOKKEEPING_RECORD_OPERATION],
+      },
+    ]);
+    const recOutcome = await recordPromise;
+    expect(recOutcome).toEqual({ status: 'failed', message: 'Request cancelled.' });
+    expect(invoke).not.toHaveBeenCalled();
+
+    const discoverAbort = new AbortController();
+    discoverAbort.abort();
+    const discOutcome = await listEzBookkeepingTargets({
+      signal: discoverAbort.signal,
+      requireRuntimeFn: reqRuntime,
+    });
+    expect(discOutcome).toEqual({ ok: false, reason: 'failed', message: 'Request cancelled.' });
+  });
+});
+
+describe('InvoiceShelf App Shell 0.28.0 Scope Lifecycle & Isolation', () => {
+  it('reads view identity strictly from snapshot.view.viewKey (never ephemeral scope.viewKey) and handles late-mount revoked immediately', () => {
+    const viewOnlySnapshot = {
+      identity: { status: 'signed-in', user: null, viewKey: 'identity-1', signal: new AbortController().signal },
+      runtime: {
+        status: 'connected',
+        scope: { viewKey: 'connection-7', signal: new AbortController().signal, client: {} as never, features: {} as never },
+      },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      revoked: false,
+      view: null,
+      webView: null,
+    } as unknown as NimiAppSessionSnapshot;
+
+    expect(resolveInvoiceShelfSnapshotViewKey(viewOnlySnapshot)).toBeNull();
+    expect(
+      resolveInvoiceShelfSnapshotViewKey({
+        ...viewOnlySnapshot,
+        view: { viewKey: 'view-invoiceshelf-a', scope: null },
+      } as unknown as NimiAppSessionSnapshot),
+    ).toBe('view-invoiceshelf-a');
+
+    const resets: InvoiceShelfScopeResetReason[] = [];
+    const detach = attachInvoiceShelfScopeLifecycle(new EventTarget(), {
+      getSnapshot: () => ({ ...viewOnlySnapshot, revoked: true }),
+      onAccountReset: (reason) => resets.push(reason),
+    });
+    expect(resets).toEqual(['revoked']);
+    detach();
+  });
+
+  it('preserves drafts on guest view===null, first connect, and same-view reconnect; resets once on revocation, sign-out, session-changed, and direct viewKey switch', () => {
+    const target = new EventTarget();
+    const resets: InvoiceShelfScopeResetReason[] = [];
+    let currentSnapshot: NimiAppSessionSnapshot = {
+      identity: { status: 'checking' },
+      runtime: { status: 'disconnected' },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      revoked: false,
+      view: null,
+      webView: null,
+    };
+
+    const detach = attachInvoiceShelfScopeLifecycle(target, {
+      getSnapshot: () => currentSnapshot,
+      onAccountReset: (reason) => resets.push(reason),
+    });
+
+    // 1. Guest initial state (view === null, revoked === false) MUST NOT trigger reset
+    expect(resets).toEqual([]);
+
+    // 2. First-time connect (`null` -> `view-A`, retained: false): MUST NOT reset
+    const scopeA1 = { viewKey: 'connection-1', signal: new AbortController().signal, client: {} as never, features: {} as never };
+    currentSnapshot = {
+      ...currentSnapshot,
+      identity: { status: 'signed-in', user: null, viewKey: 'identity-1', signal: new AbortController().signal },
+      runtime: { status: 'connected', scope: scopeA1 },
+      view: { viewKey: 'view-A', scope: scopeA1 },
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: scopeA1, viewKey: 'view-A', retained: false, reason: 'connected' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual([]);
+
+    // 3. Same-view transient disconnect + reconnect with a NEW ephemeral scope.viewKey (`connection-2`): MUST NOT reset
+    currentSnapshot = {
+      ...currentSnapshot,
+      runtime: { status: 'recovering' },
+      view: { viewKey: 'view-A', scope: null },
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: null, viewKey: 'view-A', retained: true, reason: 'transient-disconnect' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual([]);
+
+    const scopeA2 = { viewKey: 'connection-2', signal: new AbortController().signal, client: {} as never, features: {} as never };
+    currentSnapshot = {
+      ...currentSnapshot,
+      runtime: { status: 'connected', scope: scopeA2 },
+      view: { viewKey: 'view-A', scope: scopeA2 },
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: scopeA2, viewKey: 'view-A', retained: true, reason: 'connected' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual([]);
+
+    // 4. Direct viewKey switch (`view-A` -> `view-B`): resets ONCE across same-tick events
+    const scopeB = { viewKey: 'connection-3', signal: new AbortController().signal, client: {} as never, features: {} as never };
+    currentSnapshot = {
+      ...currentSnapshot,
+      identity: { status: 'signed-in', user: null, viewKey: 'identity-2', signal: new AbortController().signal },
+      runtime: { status: 'connected', scope: scopeB },
+      view: { viewKey: 'view-B', scope: scopeB },
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: scopeB, viewKey: 'view-B', retained: false, reason: 'connected' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual(['view-switched']);
+
+    // 5. Explicit sign-out resets once
+    currentSnapshot = {
+      ...currentSnapshot,
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      view: null,
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: null, viewKey: null, retained: false, reason: 'signed-out' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual(['view-switched', 'signed-out']);
+
+    // 6. Reconnect to `view-C` and revoke (`nimi:revoked` + same-tick events): resets ONCE
+    const scopeC = { viewKey: 'connection-4', signal: new AbortController().signal, client: {} as never, features: {} as never };
+    currentSnapshot = {
+      ...currentSnapshot,
+      identity: { status: 'signed-in', user: null, viewKey: 'identity-3', signal: new AbortController().signal },
+      runtime: { status: 'connected', scope: scopeC },
+      view: { viewKey: 'view-C', scope: scopeC },
+      revoked: false,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: scopeC, viewKey: 'view-C', retained: false, reason: 'connected' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+
+    currentSnapshot = {
+      ...currentSnapshot,
+      runtime: { status: 'disconnected' },
+      view: null,
+      revoked: true,
+    };
+    target.dispatchEvent(new CustomEvent('nimi:revoked', { detail: { reasonCode: 'RUNTIME_CLIENT_SOURCE_PAUSED' } }));
+    target.dispatchEvent(new CustomEvent('nimi:scope-change', {
+      detail: { scope: null, viewKey: null, retained: false, reason: 'revoked' },
+    }));
+    target.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: currentSnapshot } }));
+    expect(resets).toEqual(['view-switched', 'signed-out', 'revoked']);
+
+    detach();
   });
 });

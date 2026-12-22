@@ -1,4 +1,15 @@
-import { registerNimiShellElements } from '@nimiplatform/app-shell/runtime';
+import {
+  getNimiShell,
+  registerNimiShellElements,
+  type NimiShellElement,
+} from '@nimiplatform/app-shell/runtime';
+
+export {
+  attachInvoiceShelfScopeLifecycle,
+  resolveInvoiceShelfSnapshotViewKey,
+  type InvoiceShelfScopeLifecycleOptions,
+  type InvoiceShelfScopeResetReason,
+} from './scope-lifecycle.js';
 
 declare const __NIMI_APP_SHELL_BOOTSTRAP__: unknown;
 
@@ -11,9 +22,12 @@ let initialized = false;
  * `#nimi-shell-bootstrap` into `<head>`, and mounts a single empty
  * `<nimi-shell>` sibling on `document.body` outside InvoiceShelf's Vue root.
  */
-export function initNimiShellForInvoiceShelf(): void {
-  if (initialized || typeof document === 'undefined') {
-    return;
+export function initNimiShellForInvoiceShelf(): NimiShellElement | null {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+  if (initialized) {
+    return getNimiShell(document);
   }
   initialized = true;
 
@@ -35,4 +49,6 @@ export function initNimiShellForInvoiceShelf(): void {
     shell.setAttribute('app-id', INVOICESHELF_APP_ID);
     document.body.appendChild(shell);
   }
+
+  return getNimiShell(document);
 }

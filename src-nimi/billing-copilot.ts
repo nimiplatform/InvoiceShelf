@@ -495,6 +495,11 @@ export async function runBillingCopilotStream(options: {
     maxTokens: 1600,
   });
 
+  if (options.signal?.aborted || scope.signal.aborted) {
+    void Promise.resolve(stream.cancel()).catch(() => undefined);
+    return { status: 'canceled', text: '' };
+  }
+
   let accumulated = '';
   let canceled = false;
 
@@ -516,6 +521,10 @@ export async function runBillingCopilotStream(options: {
       if (event.type === 'delta') {
         accumulated += event.text;
         options.onDelta?.(accumulated);
+        if (canceled || options.signal?.aborted || scope.signal.aborted) {
+          cancelStream();
+          return { status: 'canceled', text: accumulated };
+        }
       } else if (event.type === 'failed') {
         return {
           status: 'failed',
@@ -634,8 +643,14 @@ export async function listEzBookkeepingTargets(options: {
       message: 'Connect to Nimi Home to discover running ezBookkeeping ledgers.',
     };
   }
+  if (options.signal?.aborted || guard.scope.signal.aborted) {
+    return { ok: false, reason: 'failed', message: 'Request cancelled.' };
+  }
   try {
     const catalog = await guard.scope.client.integration.listCatalog();
+    if (options.signal?.aborted || guard.scope.signal.aborted) {
+      return { ok: false, reason: 'failed', message: 'Request cancelled.' };
+    }
     const targets: EzBookkeepingTargetSummary[] = catalog
       .filter((entry) => entry.integrationId === EZBOOKKEEPING_LEDGER_INTEGRATION_ID)
       .map((entry) => ({
@@ -696,6 +711,9 @@ export async function recordInvoiceIncomeInEzBookkeeping(
 
   try {
     const targets = await scope.client.integration.listCatalog();
+    if (input.signal?.aborted || scope.signal.aborted) {
+      return { status: 'failed', message: 'Request cancelled.' };
+    }
     const resolved = resolveEzBookkeepingTarget(
       targets,
       EZBOOKKEEPING_RECORD_OPERATION,

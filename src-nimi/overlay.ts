@@ -1,4 +1,5 @@
-import { initNimiShellForInvoiceShelf } from './shell-bootstrap.js';
+import { getNimiShell, type NimiShellElement } from '@nimiplatform/app-shell/runtime';
+import { attachInvoiceShelfScopeLifecycle, initNimiShellForInvoiceShelf } from './shell-bootstrap.js';
 import {
   fetchLiveInvoiceShelfSnapshot,
   listEzBookkeepingTargets,
@@ -41,7 +42,7 @@ function createElement<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function mountBillingCopilotDrawer(): void {
+function mountBillingCopilotDrawer(shell: NimiShellElement | null): void {
   if (document.getElementById('invoiceshelf-nimi-copilot-root')) {
     return;
   }
@@ -162,8 +163,11 @@ function mountBillingCopilotDrawer(): void {
 
   let latestSnapshot: InvoiceShelfLiveSnapshot | null = null;
   let activeAbort: AbortController | null = null;
+  let activeDiscoverAbort: AbortController | null = null;
+  let activeRecordAbort: AbortController | null = null;
   let activeMode: BillingCopilotMode = 'draft-items';
   let boundLedgerTargetRef: string | undefined;
+  let accountEpoch = 0;
 
   const presets: ReadonlyArray<{ label: string; mode: BillingCopilotMode; prompt: string }> = [
     {
@@ -370,11 +374,58 @@ function mountBillingCopilotDrawer(): void {
     activeAbort?.abort();
   });
 
+  const resetPrivateNimiState = () => {
+    accountEpoch += 1;
+    activeAbort?.abort();
+    activeAbort = null;
+    activeDiscoverAbort?.abort();
+    activeDiscoverAbort = null;
+    activeRecordAbort?.abort();
+    activeRecordAbort = null;
+    runBtn.disabled = false;
+    cancelBtn.hidden = true;
+    discoverBtn.disabled = false;
+    recordBtn.disabled = invoiceSelect.disabled;
+    outputBox.textContent = '';
+    outputBox.hidden = true;
+    setNotice(null);
+    boundLedgerTargetRef = undefined;
+    populateTargets([]);
+    ledgerStatus.textContent = '';
+  };
+
+  const detachScopeLifecycle = attachInvoiceShelfScopeLifecycle(shell ?? document, {
+    getSnapshot: () => getNimiShell(document)?.snapshot ?? shell?.snapshot ?? null,
+    onAccountReset: () => {
+      // Isolates private AI output & ezBookkeeping target binding on revocation/sign-out/account switch
+      // while preserving InvoiceShelf's local SQLite billing records and drafts untouched.
+      resetPrivateNimiState();
+    },
+  });
+
+  window.addEventListener(
+    'pagehide',
+    () => {
+      detachScopeLifecycle();
+      activeAbort?.abort();
+      activeAbort = null;
+      activeDiscoverAbort?.abort();
+      activeDiscoverAbort = null;
+      activeRecordAbort?.abort();
+      activeRecordAbort = null;
+    },
+    { once: true },
+  );
+
   runBtn.addEventListener('click', async () => {
     if (activeAbort) return;
+    const runEpoch = accountEpoch;
     setNotice(null);
     if (!latestSnapshot) {
       await loadSnapshot();
+    }
+    if (runEpoch !== accountEpoch) {
+      return;
     }
     if (!latestSnapshot) {
       setNotice('Could not read live InvoiceShelf SQLite records.', true);
@@ -395,9 +446,14 @@ function mountBillingCopilotDrawer(): void {
         snapshot: latestSnapshot,
         signal: controller.signal,
         onDelta: (text) => {
+          if (runEpoch !== accountEpoch || controller.signal.aborted) return;
           outputBox.textContent = text;
         },
       });
+
+      if (runEpoch !== accountEpoch) {
+        return;
+      }
 
       if (result.status === 'completed') {
         outputBox.textContent = result.text;
@@ -412,19 +468,33 @@ function mountBillingCopilotDrawer(): void {
         setNotice(result.message, true);
       }
     } catch (error) {
+      if (runEpoch !== accountEpoch) {
+        return;
+      }
       setNotice(error instanceof Error ? error.message : 'AI Billing Copilot failed.', true);
     } finally {
-      activeAbort = null;
-      runBtn.disabled = false;
-      cancelBtn.hidden = true;
+      if (activeAbort === controller) {
+        activeAbort = null;
+      }
+      if (runEpoch === accountEpoch) {
+        runBtn.disabled = false;
+        cancelBtn.hidden = true;
+      }
     }
   });
 
   discoverBtn.addEventListener('click', async () => {
+    if (activeDiscoverAbort) return;
+    const runEpoch = accountEpoch;
+    const controller = new AbortController();
+    activeDiscoverAbort = controller;
     discoverBtn.disabled = true;
     ledgerStatus.textContent = 'Checking connected ezBookkeeping ledgers...';
     try {
-      const resp = await listEzBookkeepingTargets();
+      const resp = await listEzBookkeepingTargets({ signal: controller.signal });
+      if (runEpoch !== accountEpoch || controller.signal.aborted) {
+        return;
+      }
       if (!resp.ok) {
         ledgerStatus.textContent = resp.message;
         return;
@@ -434,26 +504,42 @@ function mountBillingCopilotDrawer(): void {
         ? `Found ${resp.targets.length} ezBookkeeping ledger target(s).`
         : 'No ezBookkeeping ledger is currently open in Nimi.';
     } catch (error) {
+      if (runEpoch !== accountEpoch || controller.signal.aborted) {
+        return;
+      }
       ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not query ezBookkeeping targets.';
     } finally {
-      discoverBtn.disabled = false;
+      if (activeDiscoverAbort === controller) {
+        activeDiscoverAbort = null;
+      }
+      if (runEpoch === accountEpoch) {
+        discoverBtn.disabled = false;
+      }
     }
   });
 
   recordBtn.addEventListener('click', async () => {
+    if (activeRecordAbort) return;
     const selected = latestSnapshot?.invoices.find((i) => String(i.id) === invoiceSelect.value);
     if (!selected) {
       ledgerStatus.textContent = 'Select an invoice first.';
       return;
     }
+    const runEpoch = accountEpoch;
+    const controller = new AbortController();
+    activeRecordAbort = controller;
     recordBtn.disabled = true;
     ledgerStatus.textContent = `Recording ${selected.invoiceNumber} income in ezBookkeeping...`;
     try {
       const outcome = await recordInvoiceIncomeInEzBookkeeping({
         invoice: selected,
         date: dateInput.value || selected.invoiceDate,
+        signal: controller.signal,
         ...(boundLedgerTargetRef !== undefined ? { preferredTargetRef: boundLedgerTargetRef } : {}),
       });
+      if (runEpoch !== accountEpoch || controller.signal.aborted) {
+        return;
+      }
       if (outcome.status === 'completed') {
         boundLedgerTargetRef = outcome.targetRef;
         ledgerStatus.textContent = `Recorded ${outcome.entry.amount.toFixed(2)} ${outcome.entry.currency} income in ${outcome.entry.accountName || 'ezBookkeeping'}.`;
@@ -463,9 +549,17 @@ function mountBillingCopilotDrawer(): void {
         ledgerStatus.textContent = outcome.message;
       }
     } catch (error) {
+      if (runEpoch !== accountEpoch || controller.signal.aborted) {
+        return;
+      }
       ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not record in ezBookkeeping.';
     } finally {
-      recordBtn.disabled = false;
+      if (activeRecordAbort === controller) {
+        activeRecordAbort = null;
+      }
+      if (runEpoch === accountEpoch) {
+        recordBtn.disabled = false;
+      }
     }
   });
 }
@@ -474,9 +568,9 @@ function boot(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined' || window.self !== window.top) {
     return;
   }
-  initNimiShellForInvoiceShelf();
+  const shell = initNimiShellForInvoiceShelf();
   if (!isEmbeddedOrAuthPage()) {
-    mountBillingCopilotDrawer();
+    mountBillingCopilotDrawer(shell);
   }
 }
 
