@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [InvoiceShelf/InvoiceShelf](https://github.com/InvoiceShelf/InvoiceShelf)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/nimi/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg">
@@ -107,6 +113,8 @@ InvoiceShelf 3.x requires PHP 8.4 or 8.5 and supports MySQL/MariaDB,
 PostgreSQL, and SQLite. Docker includes the required application runtime.
 
 ## Learn and get help
+
+For the Nimi edition, [report issues to Nimi](https://github.com/nimiplatform/nimi/issues). The following channels are for the original project.
 
 - [User and installation documentation](https://docs.invoiceshelf.com/)
 - [API reference](https://api-docs.invoiceshelf.com/)

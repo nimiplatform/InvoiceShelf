@@ -32,4 +32,4 @@ Manage customers, estimates, recurring and one-off invoices, credit notes, expen
 
 - Email delivery and optional third-party payment or storage drivers remain inactive until you configure SMTP or driver credentials in InvoiceShelf Settings.
 - Cross-app ezBookkeeping income recording requires ezBookkeeping to be open in Nimi with integration permission granted.
-- Built on the AGPL-3.0-licensed [InvoiceShelf](https://github.com/InvoiceShelf/InvoiceShelf) project. Report Nimi packaging or integration issues at [nimiplatform/InvoiceShelf](https://github.com/nimiplatform/InvoiceShelf/issues).
+- Built on the AGPL-3.0-licensed [InvoiceShelf](https://github.com/InvoiceShelf/InvoiceShelf) project. Report Nimi packaging or integration issues on the [Nimi issue tracker](https://github.com/nimiplatform/nimi/issues).

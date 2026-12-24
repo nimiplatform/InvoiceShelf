@@ -11,7 +11,7 @@
   "author": "InvoiceShelf contributors; Nimi adaptation contributors",
   "license": "AGPL-3.0-or-later",
   "bugs": {
-    "url": "https://github.com/nimiplatform/InvoiceShelf/issues"
+    "url": "https://github.com/nimiplatform/nimi/issues"
   },
   "packageManager": "pnpm@10.34.9",
   "engines": {
